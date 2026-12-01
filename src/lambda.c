@@ -23,7 +23,7 @@ int ResizeArray(void* DynArray, int Size) {
         if (Data) {
             Array->Data = Data;
             PROFILE_ALLOC(Data, Array->Capacity);
-        } 
+        }
         PROFILE_END();
     }
 
@@ -31,22 +31,25 @@ int ResizeArray(void* DynArray, int Size) {
     return Data ? 0 : 1;
 }
 
+// (TODO) Use a general purpose allocator to relocate the sized terms instead of expanding them in place
 void UpdateFuncSize(Func* Output, int StartIndex, int SizeOffset) {
     // Updates sized terms
     PROFILE_SCOPE();
-	for (int i = 0; i < StartIndex; i++)
-		if (Output[i].Size > StartIndex - i)
-			Output[i].Size += SizeOffset;
+    for (int i = 0; i < StartIndex; i++)
+        if (Output[i].Size > StartIndex - i)
+            Output[i].Size += SizeOffset;
 
     PROFILE_END();
 }
 
 int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursionCount) {
     PROFILE_NAMED("Lambda evaluation");
-    
+
     int ReturnValue = 1;
     int AbstractionsParsed = 0;
-    int PostFreeVariable = 0;
+    int PostUnapplied = 0;
+    int PrevCount = 0;
+    int RecursionPrev = 0;
 
     // Resizes the output buffer to fit the input buffer
     FuncArray Output = *OutBuffer;
@@ -82,14 +85,17 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
             if (ResizeArray(&Abstractions, (++SizedIndex + 1) * sizeof (Abstraction))) goto CallFuncDefer;
             SizedEnds[SizedIndex] = i + Output.Data[i].Size;
         }
+
+        // Fixed point tokens are only placed after recursive abstractions
+        else if (Output.Data[i].InputID == INT_MAX && (i == 0 || Output.Data[i - 1].Size == 1 || Output.Data[i - 1].InputID == 0)) goto CallFuncDefer;
     }
 
     // Initializes a sentinel for function lookups
     Funcs.Data[0] = (FuncStack) {.PrevIndex = 1};
-	
-	for (int i = 0; i < Output.Size || Funcs.Size;) {
+    
+    for (int i = 0; i < Output.Size || Funcs.Size;) {
         // Removes arguments and groupings after parsing a function
-    	if (Funcs.Size && i >= Funcs.Data[Funcs.Size].Index + Output.Data[Funcs.Data[Funcs.Size].Index].Size) {
+        if (Funcs.Size && i >= Funcs.Data[Funcs.Size].Index + Output.Data[Funcs.Data[Funcs.Size].Index].Size) {
             PROFILE_NAMED("Removing arguments");
 
             int LastInputIndex = i;
@@ -106,7 +112,7 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
 
                     if (Index >= LastInputIndex) break;
                     Funcs.Data[j].InputCount = 0;
-                } 
+                }
 
                 // Updates size and positions from removing arguments
                 LastInputIndex += Output.Data[LastInputIndex].Size;
@@ -122,7 +128,7 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
             }
 
             // Calculates the number of preceding groupings ending before or at the end of the current function
-            int GroupingCount = 0;            
+            int GroupingCount = 0;
             int FuncOffset = 0;
             int UpdateIndex = Funcs.Data[Funcs.Size].Index;
             for (int F = Funcs.Size; UpdateIndex; GroupingCount++, UpdateIndex--) {
@@ -154,18 +160,29 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
             // Restores the previous parsing state
             if (Funcs.Data[Funcs.Size].PrevIndex) {
                 i = Funcs.Data[Funcs.Size].PrevIndex - 1;
-                PostFreeVariable = 0;
+                PostUnapplied = 0;
+                if (RecursionPrev > --PrevCount) RecursionPrev = 0;
             }
 
             Funcs.Size -= FuncOffset;
             Funcs.Size--;
             FuncArgs.Size = Funcs.Data[Funcs.Size].ArgumentIndex + Funcs.Data[Funcs.Size].InputCount;
-            if (PostFreeVariable) i = Funcs.Data[Funcs.Size].Index + Output.Data[Funcs.Data[Funcs.Size].Index].Size;
+            if (PostUnapplied) i = Funcs.Data[Funcs.Size].Index + Output.Data[Funcs.Data[Funcs.Size].Index].Size;
             PROFILE_END();
-    	}
-    	
+        }
+        
         // Parses variables
-    	else if (Output.Data[i].Size < 2) {
+        else if (Output.Data[i].Size < 2) {
+            // Removes fixed point tokens when not potentially recursing during lazy evaluation
+            if (Output.Data[i].InputID == INT_MAX) {
+                if (PrevCount == 0) {
+                    Output.Size--;
+                    Profile_memmove(Output.Data + i, Output.Data + i + 1, (Output.Size - i) * sizeof (Func));
+                    UpdateFuncSize(Output.Data, i, -1);
+                } else i++;
+                continue;
+            }
+
             // Determines the number of applied and unapplied variables
             // Stops counting when detecting a sentinel value or the current variable is bound to an abstraction
             int F = Funcs.Size + 1;
@@ -180,23 +197,25 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
             // Detects sentinel values for unapplied bound variables and free variables
             int BoundID = Output.Data[i].InputID - ScopedOffset + Output.Data[Funcs.Data[F].Index].InputID + Funcs.Data[F].InputCount;
             if (Funcs.Data[F].PrevIndex || BoundID >= Funcs.Data[F].InputCount) {
-                // Unapplied bound variables cannot be reduced so the applied variable count decreases their bound ID instead
-                // Free variables do not need separate parsing when not evaluating arguments
-                if (F == 0 || Funcs.Data[F].PrevIndex == 0) {
+                // Unapplied variables cannot be reduced so the applied variable count decreases their bound ID instead
+                // (TODO) Find if there is a way to apply variables bound to previous functions
+                if (RecursionPrev == 0) {
                     Output.Data[i++].InputID -= AppliedOffset;
                     continue;
                 }
 
-                // Free variables may later become bound when evaluating arguments
+                // Variables unapplied when evaluating arguments may become applied later
                 // So Input IDs must be updated to remove potential arguments from functions
-                PROFILE_NAMED("Free variable evaluation");
+                PROFILE_NAMED("Unapplied variable evaluation");
                 int StackIndex = 0;
                 Abstractions.Data[0] = (Abstraction) {
                     .ScopeOffset = 0,
                     .OffsetEnd = i
                 };
 
+                while (Funcs.Data[F].PrevIndex == 0) F--;
                 int ScopeF = F;
+
                 for (int j = Funcs.Data[F].Index; j < i; j++) {
                     // Decreases the function index or scope offset at the end of an abstraction
                     while (ScopeF && j >= Funcs.Data[ScopeF].Index + Output.Data[Funcs.Data[ScopeF].Index].Size) ScopeF--;
@@ -211,7 +230,7 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
                         Abstractions.Data[StackIndex].OffsetEnd = j + Output.Data[j].Size;
                     }
 
-                    if (Output.Data[j].Size == 1 && Output.Data[j].InputID >= Abstractions.Data[StackIndex].ScopeOffset) {
+                    if (Output.Data[j].Size == 1 && Output.Data[j].InputID >= Abstractions.Data[StackIndex].ScopeOffset && Output.Data[j].InputID != INT_MAX) {
                         // Stops counting potential inputs when detecting a sentinel value or the current variable is bound to an abstraction
                         int F = ScopeF + 1;
                         int AppliedOffset = 0;
@@ -226,13 +245,13 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
                     }
                 }
 
-                // Removes inputs because they are now potential arguments of a free variable
+                // Removes inputs because they are now potential arguments of a unapplied variable
                 for (int j = F; j <= Funcs.Size; j++) {
                     Output.Data[Funcs.Data[j].Index].InputID += Funcs.Data[j].InputCount;
                     Funcs.Data[j].InputCount = 0;
                 }
 
-                PostFreeVariable = 1;
+                PostUnapplied = 1;
                 i = Funcs.Data[Funcs.Size].Index + Output.Data[Funcs.Data[Funcs.Size].Index].Size;
                 PROFILE_END();
                 continue;
@@ -256,6 +275,7 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
                 // Marks the selected argument as reduced before parsing
                 FuncArgs.Data[Funcs.Data[F].ArgumentIndex + BoundID].IsReduced = 1;
                 i = ArgumentIndex;
+                PrevCount++;
                 continue;
             }
 
@@ -301,11 +321,11 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
 
                 // Use the scoped argument count to increase bound IDs for variables that are free or bounded outside the current abstraction
                 Output.Data[ReductionIndex++] = Output.Data[j];
-                if (Output.Data[j].Size == 1 && Output.Data[j].InputID >= Abstractions.Data[StackIndex].ScopeOffset)
+                if (Output.Data[j].Size == 1 && Output.Data[j].InputID >= Abstractions.Data[StackIndex].ScopeOffset && Output.Data[j].InputID != INT_MAX)
                     Output.Data[ReductionIndex - 1].InputID += ScopedOffset;
                 
                 // Increases the scope offset when parsing an abstraction
-                else if (Output.Data[j].InputID) {
+                else if (Output.Data[j].Size != 1 && Output.Data[j].InputID) {
                     if (ResizeArray(&Abstractions, (++StackIndex + 1) * sizeof (Abstraction))) goto CallFuncDefer;
                     Abstractions.Data[StackIndex].ScopeOffset = Abstractions.Data[StackIndex - 1].ScopeOffset + Output.Data[j].InputID;
                     Abstractions.Data[StackIndex].OffsetEnd = j + Output.Data[j].Size;
@@ -313,10 +333,10 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
             }
 
             // Updates size and positions from applying a beta reduction
-            Output.Size += SizeOffset;            
+            Output.Size += SizeOffset;
             UpdateFuncSize(Output.Data, i, SizeOffset);
             PROFILE_END();
-    	}
+        }
 
         // Parses groupings
         else if (Output.Data[i].InputID == 0) {
@@ -333,6 +353,9 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
         
         // Applies bound variables in abstractions
         else {
+            // Limits the parsing of recursive abstractions with unapplied variables during lazy evaluation
+            if (i < Output.Size - 1 && Output.Data[i + 1].InputID == INT_MAX && Output.Data[i + 1].Size == 1 && RecursionPrev == 0) RecursionPrev = PrevCount;
+
             // Initializes a function without bound variables
             if (ResizeArray(&Funcs, (++Funcs.Size + 1) * sizeof (FuncStack))) goto CallFuncDefer;
             Funcs.Data[Funcs.Size] = (FuncStack) {
@@ -346,32 +369,29 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
             // The index of the sized term bounding the argument search is capped at the previous variable
             PROFILE_NAMED("Abstraction evaluation");
 
-            int MaxIndex = INT_MAX;
+            int MinIndex = -1;
             for (int j = i; j; j--)
-                if (Output.Data[j].Size < 2) {
-                    MaxIndex = j + 1;
-                    MaxIndex += Output.Data[MaxIndex].Size;
+                if (Output.Data[j].Size < 2 && Output.Data[j].InputID != INT_MAX) {
+                    MinIndex = j + 1;
                     break;
                 }
 
             int F = Funcs.Size - 1;
             int SearchIndex = Funcs.Data[F].Index;
-            SearchIndex += Output.Data[SearchIndex].Size;
-
-            if (MaxIndex < SearchIndex) {
+            if (MinIndex > SearchIndex) {
                 F++;
-                SearchIndex = MaxIndex;
+                SearchIndex = MinIndex;
             }
 
             for (int I = i, Offset = 0; Output.Data[i].InputID;) {
                 // Cannot update the current function with arguments of previously applied functions
-                if (F == 0 ? I + Output.Data[I].Size >= Output.Size : I + Output.Data[I].Size >= SearchIndex) {
+                if (F == 0 ? I + Output.Data[I].Size >= Output.Size : I + Output.Data[I].Size >= SearchIndex + Output.Data[SearchIndex].Size) {
                     int ArgumentCount = 0;
                     int NextScope = 0;
-                    if (SearchIndex >= MaxIndex) break;
+                    if (SearchIndex <= MinIndex) break;
 
                     do {
-                        if (F == 0 ? I + Output.Data[I].Size >= Output.Size : I + Output.Data[I].Size >= SearchIndex) {
+                        if (F == 0 ? I + Output.Data[I].Size >= Output.Size : I + Output.Data[I].Size >= SearchIndex + Output.Data[SearchIndex].Size) {
                             ArgumentCount += Funcs.Data[F].InputCount;
                             Offset += Funcs.Data[F].InputCount;
 
@@ -383,7 +403,7 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
 
                             // Updates the search index with the previous function
                             SearchIndex = Funcs.Data[--F].Index;
-                            SearchIndex += Output.Data[SearchIndex].Size;
+                            if (SearchIndex < MinIndex) SearchIndex = MinIndex;
                             continue;
                         }
 
@@ -415,61 +435,61 @@ int CallFunc(Func* Called, int CalledCount, FuncArray* OutBuffer, int MaxRecursi
             if (Funcs.Data[Funcs.Size].InputCount && ++AbstractionsParsed >= MaxRecursionCount) goto CallFuncDefer;
             PROFILE_END();
         }
-	}
-    
+    }
+
     // Removes groupings following a sized term
-	for (int i = 0; i < Output.Size;)
-       	if ((i == 0 || Output.Data[i - 1].Size != 1) && Output.Data[i].Size != 1 && Output.Data[i].InputID == 0) {
-        	Output.Size--;
+    for (int i = 0; i < Output.Size;)
+        if ((i == 0 || Output.Data[i - 1].Size != 1) && Output.Data[i].Size != 1 && Output.Data[i].InputID == 0) {
+            Output.Size--;
             Profile_memmove(Output.Data + i, Output.Data + i + 1, (Output.Size - i) * sizeof (Func));
-          	 
-           	for (int j = 0; j < i; j++)
-            	if (Output.Data[j].Size > i - j)
-                	Output.Data[j].Size--;
-    	} else i++;
-    
+            
+            for (int j = 0; j < i; j++)
+                if (Output.Data[j].Size > i - j)
+                    Output.Data[j].Size--;
+        } else i++;
+        
     // Combines abstractions when they end where the following abstraction ends
-	for (int i = 0; i < Output.Size - 1;)
-       	if (Output.Data[i + 1].Size != 1 && Output.Data[i].InputID && Output.Data[i + 1].InputID && Output.Data[i].Size - 1 == Output.Data[i + 1].Size) {
-           	int StackIndex = 0;
+    for (int i = 0; i < Output.Size - 1;)
+        if (Output.Data[i + 1].Size != 1 && Output.Data[i].InputID && Output.Data[i + 1].InputID && Output.Data[i].Size - 1 == Output.Data[i + 1].Size) {
+            int StackIndex = 0;
             Abstractions.Data[0] = (Abstraction) {
                 .ScopeOffset = 0,
                 .OffsetEnd = i + Output.Data[i].Size
             };
 
             int TotalBounds = Output.Data[i].InputID + Output.Data[i + 1].InputID;
-        	for (int j = i + 2; j < Output.Size; j++) {
+            for (int j = i + 2; j < Output.Size; j++) {
                 // Decreases the scope offset at the end of an abstraction
-            	while (j >= Abstractions.Data[StackIndex].OffsetEnd)
-            	    StackIndex--;
-               	 
+                while (j >= Abstractions.Data[StackIndex].OffsetEnd)
+                    StackIndex--;
+                
                 // Decreases the bound ID for variables bound to the first abstraction and decreases it for those bound to the following one
                 // For the reason that bound IDs are relative to the innermost abstraction
-            	if (Output.Data[j].Size == 1 && Output.Data[j].InputID - Abstractions.Data[StackIndex].ScopeOffset < TotalBounds && Output.Data[j].InputID >= Abstractions.Data[StackIndex].ScopeOffset)
+                if (Output.Data[j].Size == 1 && Output.Data[j].InputID - Abstractions.Data[StackIndex].ScopeOffset < TotalBounds && Output.Data[j].InputID >= Abstractions.Data[StackIndex].ScopeOffset)
                     if (Output.Data[j].InputID - Abstractions.Data[StackIndex].ScopeOffset >= Output.Data[i + 1].InputID)
                         Output.Data[j].InputID -= Output.Data[i + 1].InputID;
                     else Output.Data[j].InputID += Output.Data[i].InputID;
                 
                 // Increases the scope offset when parsing an abstraction
-            	else if (Output.Data[j].InputID) {
+                else if (Output.Data[j].Size != 1 && Output.Data[j].InputID) {
                     if (ResizeArray(&Abstractions, (++StackIndex + 1) * sizeof (Abstraction))) goto CallFuncDefer;
-                	Abstractions.Data[StackIndex].ScopeOffset = Abstractions.Data[StackIndex - 1].ScopeOffset + Output.Data[j].InputID;
-                	Abstractions.Data[StackIndex].OffsetEnd = j + Output.Data[j].Size;
-            	}
-        	}
+                    Abstractions.Data[StackIndex].ScopeOffset = Abstractions.Data[StackIndex - 1].ScopeOffset + Output.Data[j].InputID;
+                    Abstractions.Data[StackIndex].OffsetEnd = j + Output.Data[j].Size;
+                }
+            }
 
             // Combines two abstraction terms into one
-        	Output.Data[i].Size--;
-        	Output.Data[i].InputID = TotalBounds;
-   	 
+            Output.Data[i].Size--;
+            Output.Data[i].InputID = TotalBounds;
+    
             // Removes the remaining abstraction term
-        	Output.Size--;
+            Output.Size--;
             Profile_memmove(Output.Data + i + 1, Output.Data + i + 2, (Output.Size - i - 1) * sizeof (Func));
-          	 
-           	for (int j = 0; j < i; j++)
-            	if (Output.Data[j].Size > i - j)
-                	Output.Data[j].Size--;
-    	} else i++;
+        
+            for (int j = 0; j < i; j++)
+                if (Output.Data[j].Size > i - j)
+                    Output.Data[j].Size--;
+        } else i++;
     
     ReturnValue = 0;
 
@@ -510,6 +530,8 @@ int IntToChars(char* OutChars, int InNum) {
 }
 
 int main(int argc, char** argv) {
+    test();
+    
     // Reads the input and output file paths
     char* InFilePath = 0;
     char* OutFilePath = 0;
@@ -642,6 +664,7 @@ int main(int argc, char** argv) {
     }
 
     // Parses text with numbers separated by white space as lambda terms
+    // (TODO) create another textual representation of lambdas for simpler user input and debugging
     else {
         TermMem = malloc(InFileSize * sizeof (int));
         PROFILE_ALLOC(TermMem, InFileSize * sizeof (int));
