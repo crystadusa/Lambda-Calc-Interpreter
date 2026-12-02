@@ -530,8 +530,6 @@ int IntToChars(char* OutChars, int InNum) {
 }
 
 int main(int argc, char** argv) {
-    test();
-    
     // Reads the input and output file paths
     char* InFilePath = 0;
     char* OutFilePath = 0;
